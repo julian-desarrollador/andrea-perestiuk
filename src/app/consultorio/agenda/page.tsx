@@ -9,6 +9,11 @@ function uno(value: string | string[] | undefined) {
   return Array.isArray(value) ? value[0] : value;
 }
 
+function numero(value: string | undefined) {
+  const parsed = Number(value);
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : 0;
+}
+
 export default async function AgendaPage({
   searchParams,
 }: {
@@ -33,6 +38,10 @@ export default async function AgendaPage({
         dia={dia}
         canceladas={uno(query.canceladas) === "1"}
         whatsappFallo={uno(query.whatsapp) === "no"}
+        pasados={numero(uno(query.pasados))}
+        sinAviso={numero(uno(query.sinAviso))}
+        copia={uno(query.copia) === "1"}
+        pasar={uno(query.pasar) === "1"}
         turnos={agenda.turnos}
         bloqueos={agenda.bloqueos}
       />

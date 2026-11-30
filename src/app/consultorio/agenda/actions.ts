@@ -2,7 +2,16 @@
 
 import { redirect } from "next/navigation";
 import { hrefAgenda, mesDe, minutos, type Tramo } from "@/lib/consultorio/agenda-horario";
-import { buscarPacientes, cancelarTurno, crearBloqueo, crearTurno, leerAgenda, quitarBloqueo } from "@/lib/consultorio/agenda";
+import {
+  buscarPacientes,
+  cancelarTurno,
+  crearBloqueo,
+  crearTurno,
+  leerAgenda,
+  pasarTurnos,
+  quitarBloqueo,
+  type Pase,
+} from "@/lib/consultorio/agenda";
 import { requireSession } from "@/lib/consultorio/guard";
 
 function esRedirect(error: unknown) {
@@ -86,4 +95,30 @@ export async function borrarBloqueo(id: string, dia: string) {
   await requireSession();
   await quitarBloqueo(id);
   redirect(hrefAgenda(mesDe(dia), dia));
+}
+
+export async function diasOcupadosDelMes(mes: string): Promise<string[]> {
+  await requireSession();
+  if (!/^\d{4}-\d{2}$/.test(mes)) return [];
+  const agenda = await leerAgenda(`${mes}-01`, `${mes}-31`);
+  const dias = new Set<string>();
+  for (const turno of agenda.turnos) {
+    if (turno.status === "confirmed") dias.add(turno.dateKey);
+  }
+  for (const bloqueo of agenda.bloqueos) dias.add(bloqueo.dateKey);
+  return [...dias];
+}
+
+export async function guardarPase(input: Pase): Promise<{ error: string }> {
+  await requireSession();
+  try {
+    const { cantidad, destino, sinAviso } = await pasarTurnos(input);
+    const query = new URLSearchParams({ pasados: String(cantidad) });
+    if (input.modo === "copiar") query.set("copia", "1");
+    if (sinAviso > 0) query.set("sinAviso", String(sinAviso));
+    redirect(`${hrefAgenda(mesDe(destino), destino)}&${query}#dia-elegido`);
+  } catch (error) {
+    if (esRedirect(error)) throw error;
+    return { error: error instanceof Error ? error.message : "No se pudieron pasar los turnos." };
+  }
 }

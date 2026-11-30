@@ -74,6 +74,52 @@ export function textoSobreturno(inicio: string, duracion: number, tramos: Tramo[
   return null;
 }
 
+export type FilaLlegada = {
+  id: string;
+  nombre: string;
+  timeLocal: string;
+  durationMinutes: number;
+  sobreturno: boolean;
+};
+
+// Choques de los turnos que llegan a un día: contra lo que ya está en ese día
+// y entre ellos. Un sobreturno nunca choca, y tampoco hace chocar a los demás
+// que llegan con él: alcanza con que uno de los dos sea sobreturno.
+export function choquesDeLlegada(filas: FilaLlegada[], tramos: Tramo[]) {
+  const choques = new Map<string, string>();
+  const normales = filas.filter((fila) => !fila.sobreturno);
+  for (const fila of normales) {
+    const start = minutos(fila.timeLocal);
+    if (start == null) {
+      choques.set(fila.id, "Revisá el horario.");
+      continue;
+    }
+    const end = start + fila.durationMinutes;
+    const pisa = tramos.filter((tramo) => sePisan(start, end, tramo.start, tramo.end));
+    const conTurno = pisa.some((tramo) => tramo.kind === "turno");
+    const conBloqueo = pisa.some((tramo) => tramo.kind === "bloqueo");
+    if (conTurno || conBloqueo) {
+      choques.set(
+        fila.id,
+        conTurno && conBloqueo
+          ? "Choca con un turno y un bloqueo."
+          : conTurno
+            ? "Ya hay un turno a esta hora."
+            : "Este horario está bloqueado.",
+      );
+      continue;
+    }
+    const otra = normales.find((item) => {
+      if (item.id === fila.id) return false;
+      const otherStart = minutos(item.timeLocal);
+      if (otherStart == null) return false;
+      return sePisan(start, end, otherStart, otherStart + item.durationMinutes);
+    });
+    if (otra) choques.set(fila.id, `Se pisa con ${otra.nombre}.`);
+  }
+  return choques;
+}
+
 export function terminaDespuesDeLas20(inicio: string, duracion: number) {
   const start = minutos(inicio);
   return start != null && start + duracion > 20 * 60;

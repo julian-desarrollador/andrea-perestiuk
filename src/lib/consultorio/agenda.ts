@@ -1,6 +1,7 @@
 import type { Collection } from "mongodb";
 import {
   aWhatsapp,
+  choquesDeLlegada,
   esDuracion,
   fechaCorta,
   horariosDeFin,
@@ -10,6 +11,7 @@ import {
   minutos,
   sePisan,
   telefonoValido,
+  type Tramo,
 } from "./agenda-horario";
 import { consultorioDb } from "./db";
 import { isIsoDate } from "./fecha";
@@ -30,6 +32,10 @@ export type Turno = {
   status: TurnoEstado;
   reminder: boolean;
   sobreturno?: boolean;
+  // Fecha a la que se pasó (en el turno original, ya cancelado).
+  movidoA?: string;
+  // Fecha de la que viene (en el turno nuevo).
+  movidoDesde?: string;
   waAssignmentSentAt: string | null;
   waReminder24hSentAt: string | null;
   createdAt: string;
@@ -54,6 +60,21 @@ export type TurnoNuevo = {
   reason: string;
   reminder: boolean;
   sobreturno: boolean;
+};
+
+export type PaseItem = {
+  turnoId: string;
+  timeLocal: string;
+  durationMinutes: number;
+  sobreturno: boolean;
+  avisar: boolean;
+};
+
+export type Pase = {
+  origen: string;
+  destino: string;
+  modo: "mover" | "copiar";
+  items: PaseItem[];
 };
 
 type PacienteCorto = { id: string; name: string; contact: string };
@@ -155,20 +176,138 @@ export async function leerAgenda(from: string, to: string) {
     (await bloqueos()).find({ dateKey: { $gte: from, $lte: to } }, { projection: { _id: 0 } }).toArray(),
   ]);
   const turnosLimpios = citas.map((item) => plain(item));
-  const ids = [...new Set(turnosLimpios.map((item) => item.patientId))];
-  if (ids.length > 0) {
-    const database = await consultorioDb();
-    const patients = await database
-      .collection<{ id: string; name: string }>("patients")
-      .find({ id: { $in: ids } }, { projection: { _id: 0, id: 1, name: 1 } })
-      .toArray();
-    const names = new Map(patients.map((item) => [item.id, item.name]));
-    for (const turno of turnosLimpios) {
-      const name = names.get(turno.patientId);
-      if (name) turno.patientName = name;
+  await refrescarNombres(turnosLimpios);
+  return { turnos: turnosLimpios, bloqueos: huecos.map((item) => plain(item)) };
+}
+
+// El nombre guardado en el turno puede haber quedado viejo si se editó la ficha.
+async function refrescarNombres(lista: { patientId: string; patientName: string }[]) {
+  const ids = [...new Set(lista.map((item) => item.patientId))];
+  if (ids.length === 0) return;
+  const database = await consultorioDb();
+  const patients = await database
+    .collection<{ id: string; name: string }>("patients")
+    .find({ id: { $in: ids } }, { projection: { _id: 0, id: 1, name: 1 } })
+    .toArray();
+  const names = new Map(patients.map((item) => [item.id, item.name]));
+  for (const turno of lista) {
+    const name = names.get(turno.patientId);
+    if (name) turno.patientName = name;
+  }
+}
+
+function tramosDe(
+  citas: { timeLocal: string; durationMinutes: number }[],
+  huecos: { start: string; end: string }[],
+): Tramo[] {
+  const tramos: Tramo[] = [];
+  for (const cita of citas) {
+    const start = minutos(cita.timeLocal);
+    if (start != null) tramos.push({ start, end: start + cita.durationMinutes, kind: "turno" });
+  }
+  for (const hueco of huecos) {
+    const start = minutos(hueco.start);
+    const end = minutos(hueco.end);
+    if (start != null && end != null) tramos.push({ start, end, kind: "bloqueo" });
+  }
+  return tramos;
+}
+
+export async function pasarTurnos(input: Pase) {
+  const origen = input.origen;
+  const destino = input.destino;
+  const modo = input.modo === "copiar" ? "copiar" : "mover";
+  if (!isIsoDate(origen) || !isIsoDate(destino)) throw new Error("Revisá los días.");
+  if (origen === destino) throw new Error("Elegí un día distinto al de los turnos.");
+
+  const items: PaseItem[] = (Array.isArray(input.items) ? input.items : []).map((item) => ({
+    turnoId: String(item?.turnoId ?? ""),
+    timeLocal: typeof item?.timeLocal === "string" ? item.timeLocal : "",
+    durationMinutes: Number(item?.durationMinutes),
+    sobreturno: item?.sobreturno === true,
+    avisar: item?.avisar === true,
+  }));
+  if (items.length === 0) throw new Error("Elegí al menos un turno.");
+  if (items.length > 80) throw new Error("Son demasiados turnos de una vez.");
+  const ids = items.map((item) => item.turnoId);
+  if (new Set(ids).size !== ids.length) throw new Error("Hay turnos repetidos.");
+  for (const item of items) {
+    if (!esHorarioDeInicio(item.timeLocal) || !esDuracion(item.durationMinutes)) {
+      throw new Error("Revisá la hora y la duración de cada turno.");
     }
   }
-  return { turnos: turnosLimpios, bloqueos: huecos.map((item) => plain(item)) };
+
+  await prepare();
+  const collection = await turnos();
+  const encontrados = await collection
+    .find({ id: { $in: ids }, dateKey: origen, status: "confirmed" }, { projection: { _id: 0 } })
+    .toArray();
+  if (encontrados.length !== ids.length) {
+    throw new Error("Algún turno cambió mientras tanto. Volvé a cargar la página.");
+  }
+  const originales = encontrados.map((item) => plain(item) as Turno);
+  await refrescarNombres(originales);
+  const porId = new Map(originales.map((item) => [item.id, item]));
+
+  const { citas, huecos } = await ocupados(destino);
+  const choques = choquesDeLlegada(
+    items.map((item) => ({
+      id: item.turnoId,
+      nombre: porId.get(item.turnoId)?.patientName ?? "",
+      timeLocal: item.timeLocal,
+      durationMinutes: item.durationMinutes,
+      sobreturno: item.sobreturno,
+    })),
+    tramosDe(citas, huecos),
+  );
+  if (choques.size > 0) {
+    throw new Error("Hay turnos que se pisan en el día nuevo. Cambiales la hora o marcalos como sobreturno.");
+  }
+
+  const now = new Date().toISOString();
+  const nuevos = items.map((item) => {
+    const original = porId.get(item.turnoId) as Turno;
+    const turno: Turno = {
+      id: crypto.randomUUID(),
+      patientId: original.patientId,
+      patientName: original.patientName,
+      phone: original.phone,
+      dateKey: destino,
+      timeLocal: item.timeLocal,
+      durationMinutes: item.durationMinutes,
+      reason: original.reason,
+      status: "confirmed",
+      reminder: original.reminder && telefonoValido(original.phone),
+      sobreturno: item.sobreturno,
+      waAssignmentSentAt: null,
+      waReminder24hSentAt: null,
+      createdAt: now,
+      updatedAt: now,
+    };
+    if (modo === "mover") turno.movidoDesde = origen;
+    return { turno, avisar: item.avisar && telefonoValido(original.phone) };
+  });
+
+  // Primero se crean los nuevos y después se cancelan los originales:
+  // si algo se corta en el medio, a lo sumo queda un turno de más, nunca uno de menos.
+  await collection.insertMany(nuevos.map(({ turno }) => ({ ...turno })));
+  if (modo === "mover") {
+    await collection.updateMany(
+      { id: { $in: ids }, dateKey: origen, status: "confirmed" },
+      { $set: { status: "cancelled", movidoA: destino, updatedAt: now } },
+    );
+  }
+
+  let sinAviso = 0;
+  for (const { turno, avisar } of nuevos) {
+    if (!avisar) continue;
+    if (await enviarAsignacion(turno)) {
+      await collection.updateOne({ id: turno.id }, { $set: { waAssignmentSentAt: new Date().toISOString() } });
+    } else {
+      sinAviso += 1;
+    }
+  }
+  return { cantidad: nuevos.length, destino, sinAviso };
 }
 
 export async function crearTurno(input: TurnoNuevo) {

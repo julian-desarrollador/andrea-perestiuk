@@ -1,8 +1,11 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
+import { diasOcupadosDelMes } from "@/app/consultorio/agenda/actions";
 import { CancelarTurno, QuitarBloqueo } from "@/components/consultorio/agenda-acciones";
+import { Confirmacion } from "@/components/consultorio/confirmacion";
+import { PasarTurnos, type TurnoAPasar } from "@/components/consultorio/pasar-turnos";
 import type { Bloqueo, Turno } from "@/lib/consultorio/agenda";
 import {
   diaCorto,
@@ -11,8 +14,11 @@ import {
   grillaDelMes,
   hrefAgenda,
   letrasSemana,
+  mesDe,
+  telefonoValido,
   tituloMes,
 } from "@/lib/consultorio/agenda-horario";
+import { todayInArgentina } from "@/lib/consultorio/fecha";
 
 export function AgendaVista({
   year,
@@ -20,6 +26,10 @@ export function AgendaVista({
   dia,
   canceladas,
   whatsappFallo,
+  pasados,
+  sinAviso,
+  copia,
+  pasar,
   turnos,
   bloqueos,
 }: {
@@ -28,6 +38,10 @@ export function AgendaVista({
   dia: string;
   canceladas: boolean;
   whatsappFallo: boolean;
+  pasados: number;
+  sinAviso: number;
+  copia: boolean;
+  pasar: boolean;
   turnos: Turno[];
   bloqueos: Bloqueo[];
 }) {
@@ -52,6 +66,83 @@ export function AgendaVista({
   const filas = [...delDia, ...bloqueosDia].sort((a, b) => a.start.localeCompare(b.start) || a.kind.localeCompare(b.kind));
   const eventos = turnos.filter((turno) => turno.dateKey === dia && turno.status === "confirmed").length + bloqueosDia.length;
   const cancelados = turnos.filter((turno) => turno.dateKey === dia && turno.status === "cancelled").length;
+  const turnosAPasar: TurnoAPasar[] = turnos
+    .filter((turno) => turno.dateKey === dia && turno.status === "confirmed")
+    .sort((a, b) => a.timeLocal.localeCompare(b.timeLocal))
+    .map((turno) => ({
+      id: turno.id,
+      patientName: turno.patientName,
+      reason: turno.reason,
+      timeLocal: turno.timeLocal,
+      durationMinutes: turno.durationMinutes,
+      sobreturno: turno.sobreturno === true,
+      reminder: turno.reminder,
+      puedeAvisar: telefonoValido(turno.phone),
+    }));
+  const abrirPase = pasar && turnosAPasar.length > 0;
+
+  // Mientras el panel de pasar turnos está abierto, el calendario de la agenda
+  // entra en "modo elegir día": tocar un día elige el destino en vez de navegar.
+  // El estado se guarda junto con el día de origen, así se descarta solo si cambia.
+  const [pase, setPase] = useState({ origen: "", destino: "", mes: "" });
+  const [pasadoPase, setPasadoPase] = useState<string | null>(null);
+  const [ocupadosPase, setOcupadosPase] = useState<{ mes: string; dias: string[] }>({ mes: "", dias: [] });
+  const paseDelDia = abrirPase && pase.origen === dia;
+  const destino = paseDelDia ? pase.destino : "";
+  const mesPase = paseDelDia && pase.mes ? pase.mes : mes;
+  const vistaYear = abrirPase ? Number(mesPase.slice(0, 4)) : year;
+  const vistaMonth = abrirPase ? Number(mesPase.slice(5, 7)) : month;
+  const gridVista = abrirPase ? grillaDelMes(vistaYear, vistaMonth) : grid;
+  const ocupadosVista =
+    !abrirPase || mesPase === mes ? ocupados : new Set(ocupadosPase.mes === mesPase ? ocupadosPase.dias : []);
+
+  useEffect(() => {
+    if (!abrirPase || mesPase === mes) return;
+    let vigente = true;
+    void diasOcupadosDelMes(mesPase)
+      .then((dias) => {
+        if (vigente) setOcupadosPase({ mes: mesPase, dias });
+      })
+      .catch(() => {
+        if (vigente) setOcupadosPase({ mes: mesPase, dias: [] });
+      });
+    return () => {
+      vigente = false;
+    };
+  }, [abrirPase, mesPase, mes]);
+
+  useEffect(() => {
+    if (!abrirPase) return;
+    const id = window.setTimeout(irAlCalendario, 60);
+    return () => window.clearTimeout(id);
+  }, [abrirPase, dia]);
+
+  function irAlCalendario() {
+    document.getElementById("calendario-agenda")?.scrollIntoView({ behavior: "smooth", block: "start" });
+  }
+
+  function cambiarMesPase(delta: number) {
+    const [y, m] = mesPase.split("-").map(Number);
+    const fecha = new Date(Date.UTC(y, m - 1 + delta, 1));
+    const key = `${fecha.getUTCFullYear()}-${String(fecha.getUTCMonth() + 1).padStart(2, "0")}`;
+    setPase({ origen: dia, destino, mes: key });
+  }
+
+  function aplicarDestino(next: string) {
+    setPase({ origen: dia, destino: next, mes: mesPase });
+    window.setTimeout(() => {
+      document.getElementById("pasar-destino")?.scrollIntoView({ behavior: "smooth", block: "start" });
+    }, 80);
+  }
+
+  function elegirDestino(next: string) {
+    if (next === dia) return;
+    if (next < todayInArgentina() && next !== destino) {
+      setPasadoPase(next);
+      return;
+    }
+    aplicarDestino(next);
+  }
   useEffect(() => {
     if (window.location.hash !== "#dia-elegido") return;
     const enfocar = () => document.getElementById("dia-elegido")?.scrollIntoView({ behavior: "smooth", block: "start" });
@@ -115,23 +206,54 @@ export function AgendaVista({
         Pacientes
       </Link>
 
-      <section className="mt-5 rounded-[22px] border border-sand bg-white p-4 lg:p-5">
+      <section
+        id="calendario-agenda"
+        className={`mt-5 scroll-mt-4 rounded-[22px] bg-white p-4 lg:p-5 ${abrirPase ? "border-2 border-[#e6b325] ring-4 ring-[#e6b325]/20" : "border border-sand"}`}
+      >
+        {abrirPase ? (
+          <div role="status" className="mb-3 flex items-start gap-3 rounded-2xl bg-[#e6b325]/15 px-3 py-2.5 text-forest">
+            <span className={`mt-0.5 shrink-0 text-gold-ink ${destino ? "" : "animate-pulse"}`}>
+              <TapIcon />
+            </span>
+            {destino ? (
+              <span>
+                Pasás los turnos al{" "}
+                <strong>
+                  {diaDeSemana(destino).toLowerCase()} {diaCorto(destino)}
+                </strong>
+                . Tocá otro día si querés cambiarlo.
+              </span>
+            ) : (
+              <span>
+                Tocá el día al que querés pasar los turnos del{" "}
+                <strong>
+                  {diaDeSemana(dia).toLowerCase()} {diaCorto(dia)}
+                </strong>
+                .
+              </span>
+            )}
+          </div>
+        ) : null}
         <div className="relative mb-3 flex items-center justify-center px-12">
-          <Link
-            href={hrefAgenda(prevKey, `${prevKey}-01`)}
-            aria-label="Mes anterior"
-            className="absolute left-0 flex h-11 w-11 items-center justify-center rounded-xl text-forest"
-          >
-            <Chevron direction="left" />
-          </Link>
-          <p className="text-center font-semibold text-forest">{tituloMes(year, month)}</p>
-          <Link
-            href={hrefAgenda(nextKey, `${nextKey}-01`)}
-            aria-label="Mes siguiente"
-            className="absolute right-0 flex h-11 w-11 items-center justify-center rounded-xl text-forest"
-          >
-            <Chevron direction="right" />
-          </Link>
+          {abrirPase ? (
+            <button type="button" onClick={() => cambiarMesPase(-1)} aria-label="Mes anterior" className={`${navClass} left-0`}>
+              <Chevron direction="left" />
+            </button>
+          ) : (
+            <Link href={hrefAgenda(prevKey, `${prevKey}-01`)} aria-label="Mes anterior" className={`${navClass} left-0`}>
+              <Chevron direction="left" />
+            </Link>
+          )}
+          <p className="text-center font-semibold text-forest">{tituloMes(vistaYear, vistaMonth)}</p>
+          {abrirPase ? (
+            <button type="button" onClick={() => cambiarMesPase(1)} aria-label="Mes siguiente" className={`${navClass} right-0`}>
+              <Chevron direction="right" />
+            </button>
+          ) : (
+            <Link href={hrefAgenda(nextKey, `${nextKey}-01`)} aria-label="Mes siguiente" className={`${navClass} right-0`}>
+              <Chevron direction="right" />
+            </Link>
+          )}
         </div>
         <div className="grid grid-cols-7 text-center text-xs font-semibold tracking-wide text-muted">
           {letrasSemana.map((letra) => (
@@ -141,7 +263,36 @@ export function AgendaVista({
           ))}
         </div>
         <div className="grid grid-cols-7 text-center">
-          {grid.map((cell) => {
+          {gridVista.map((cell) => {
+            const punto = (
+              <span className="mt-0.5 flex h-3 items-center justify-center">
+                {ocupadosVista.has(cell.dateKey) && (cell.inMonth || !abrirPase) ? (
+                  <span className="block h-2.5 w-2.5 rounded-full bg-[#e6b325]" />
+                ) : null}
+              </span>
+            );
+            if (abrirPase) {
+              const esOrigen = cell.dateKey === dia;
+              const elegido = cell.dateKey === destino;
+              return (
+                <button
+                  key={`${cell.dateKey}-${cell.inMonth}`}
+                  type="button"
+                  disabled={!cell.inMonth || esOrigen}
+                  onClick={() => elegirDestino(cell.dateKey)}
+                  aria-pressed={elegido}
+                  aria-label={esOrigen ? `${cell.day}, día de los turnos` : undefined}
+                  className="group flex flex-col items-center py-1 disabled:cursor-default"
+                >
+                  <span
+                    className={`flex h-9 w-9 items-center justify-center rounded-xl border text-sm font-semibold lg:h-11 lg:w-11 ${elegido ? "border-forest bg-forest text-cream" : esOrigen ? "border-dashed border-forest/60 bg-panel text-muted" : cell.inMonth ? "border-[#e6b325]/70 bg-white text-forest group-hover:bg-[#e6b325]/20" : "border-transparent text-muted/40"}`}
+                  >
+                    {cell.day}
+                  </span>
+                  {punto}
+                </button>
+              );
+            }
             const selected = cell.dateKey === dia;
             const [cellYear, cellMonth] = cell.dateKey.split("-");
             return (
@@ -157,9 +308,7 @@ export function AgendaVista({
                 >
                   {cell.day}
                 </span>
-                <span className="mt-0.5 flex h-3 items-center justify-center">
-                  {ocupados.has(cell.dateKey) ? <span className="block h-2.5 w-2.5 rounded-full bg-[#e6b325]" /> : null}
-                </span>
+                {punto}
               </Link>
             );
           })}
@@ -187,7 +336,48 @@ export function AgendaVista({
         </div>
       </div>
 
-      <div className="mt-4 flex flex-col gap-4">
+      {pasados > 0 ? (
+        <p role="status" className="mt-4 rounded-2xl border border-forest bg-white px-4 py-3 text-forest">
+          {copia
+            ? pasados === 1
+              ? "Se copió 1 turno"
+              : `Se copiaron ${pasados} turnos`
+            : pasados === 1
+              ? "Se pasó 1 turno"
+              : `Se pasaron ${pasados} turnos`}{" "}
+          al {diaDeSemana(dia).toLowerCase()} {diaCorto(dia)}.
+          {sinAviso > 0 ? (
+            <span className="mt-1 block text-[#6b2e2a]">
+              {sinAviso === 1 ? "No salió 1 WhatsApp" : `No salieron ${sinAviso} WhatsApp`}. Fijate abajo en los que dicen
+              “No enviada”.
+            </span>
+          ) : null}
+        </p>
+      ) : null}
+
+      {abrirPase ? (
+        <PasarTurnos
+          key={dia}
+          origen={dia}
+          turnos={turnosAPasar}
+          cerrarHref={hrefAgenda(mes, dia, canceladas)}
+          destino={destino}
+          onElegirDia={irAlCalendario}
+        />
+      ) : null}
+
+      {!abrirPase && turnosAPasar.length > 0 ? (
+        <Link
+          href={`${hrefAgenda(mes, dia, canceladas)}&pasar=1`}
+          scroll={false}
+          className="mt-4 flex h-12 items-center justify-center gap-2 rounded-2xl border border-sand bg-white text-forest"
+        >
+          <MoveIcon />
+          Pasar turnos a otro día
+        </Link>
+      ) : null}
+
+      <div className={`mt-4 flex flex-col gap-4 ${abrirPase ? "hidden" : ""}`}>
         {filas.length === 0 ? (
           <p className="py-10 text-center text-muted">No hay turnos ni bloqueos este día.</p>
         ) : (
@@ -214,7 +404,22 @@ export function AgendaVista({
                   <p className="text-muted">{duracionEnPalabras(fila.turno.durationMinutes)}</p>
                 </div>
                 <h2 className="mt-2 font-serif text-3xl leading-tight text-forest">{fila.turno.patientName}</h2>
-                {fila.turno.status === "cancelled" ? <p className="mt-1 text-[#6b2e2a]">Cancelada</p> : null}
+                {fila.turno.status === "cancelled" ? (
+                  fila.turno.movidoA ? (
+                    <Link
+                      href={`${hrefAgenda(mesDe(fila.turno.movidoA), fila.turno.movidoA, canceladas)}#dia-elegido`}
+                      className="mt-1 block text-[#6b2e2a] underline underline-offset-2"
+                    >
+                      Pasado al {diaDeSemana(fila.turno.movidoA).toLowerCase()} {diaCorto(fila.turno.movidoA)}
+                    </Link>
+                  ) : (
+                    <p className="mt-1 text-[#6b2e2a]">Cancelada</p>
+                  )
+                ) : fila.turno.movidoDesde ? (
+                  <p className="mt-1 text-sm text-muted">
+                    Pasado desde el {diaDeSemana(fila.turno.movidoDesde).toLowerCase()} {diaCorto(fila.turno.movidoDesde)}
+                  </p>
+                ) : null}
                 <p className="mt-3 text-forest">{fila.turno.reason}</p>
                 <p className="mt-3 rounded-xl border border-sand bg-cream px-3 py-2.5 text-forest">
                   <span className="block">
@@ -246,9 +451,25 @@ export function AgendaVista({
           )
         )}
       </div>
+
+      {pasadoPase ? (
+        <Confirmacion
+          title="Este día ya pasó"
+          text="Es anterior a hoy. ¿Segura que querés pasar los turnos a ese día?"
+          confirm="Sí, elegirlo"
+          onClose={() => setPasadoPase(null)}
+          onConfirm={() => {
+            const elegido = pasadoPase;
+            setPasadoPase(null);
+            aplicarDestino(elegido);
+          }}
+        />
+      ) : null}
     </div>
   );
 }
+
+const navClass = "absolute flex h-11 w-11 items-center justify-center rounded-xl text-forest";
 
 function Chevron({ direction }: { direction: "left" | "right" }) {
   return (
@@ -280,6 +501,27 @@ function SheetIcon() {
     <svg viewBox="0 0 24 24" aria-hidden="true" className="h-4 w-4 shrink-0" fill="none" stroke="currentColor" strokeWidth="1.8">
       <path strokeLinecap="round" strokeLinejoin="round" d="M7 3.5h7l5 5V20a1.5 1.5 0 0 1-1.5 1.5h-10.5A1.5 1.5 0 0 1 5.5 20V5A1.5 1.5 0 0 1 7 3.5Z" />
       <path strokeLinecap="round" d="M14 3.5V9h5.5M8.5 13h7M8.5 16.5h5" />
+    </svg>
+  );
+}
+
+function TapIcon() {
+  return (
+    <svg viewBox="0 0 24 24" aria-hidden="true" className="h-5 w-5" fill="none" stroke="currentColor" strokeWidth="1.8">
+      <path
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        d="M9 11.5V5.5a1.5 1.5 0 0 1 3 0v5m0-1a1.5 1.5 0 0 1 3 0v1.5m0-.5a1.5 1.5 0 0 1 3 0V15a6 6 0 0 1-6 6h-.6a5 5 0 0 1-3.9-1.9l-2.6-3.3a1.5 1.5 0 0 1 2.3-1.9L9 15.5"
+      />
+    </svg>
+  );
+}
+
+function MoveIcon() {
+  return (
+    <svg viewBox="0 0 24 24" aria-hidden="true" className="h-5 w-5" fill="none" stroke="currentColor" strokeWidth="1.8">
+      <rect x="3.5" y="5" width="10" height="14" rx="2" />
+      <path strokeLinecap="round" strokeLinejoin="round" d="M13.5 12h7M17.5 9l3 3-3 3" />
     </svg>
   );
 }
